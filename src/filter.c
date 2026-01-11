@@ -48,11 +48,11 @@ static sblist *fl = NULL;
 static int already_init = 0;
 
 /*
- * Initializes a list of strings containing hosts/urls to be filtered
+ * Core filter initialization from an open FILE pointer.
+ * Helper function used by both filter_init() and filter_init_from_fd().
  */
-void filter_init (void)
+static void filter_init_from_file (FILE *fd, const char *filename)
 {
-        FILE *fd;
         struct filter_list fe;
         char buf[FILTER_BUFFER_LEN];
         char *s, *start;
@@ -60,12 +60,6 @@ void filter_init (void)
 
         if (fl || already_init) {
                 return;
-        }
-
-        fd = fopen (config->filter, "r");
-        if (!fd) {
-                perror ("filter file");
-                exit (EX_DATAERR);
         }
 
         cflags = REG_NEWLINE | REG_NOSUB;
@@ -118,7 +112,7 @@ void filter_init (void)
                                 if (err == REG_ESPACE) goto oom;
                                 fprintf (stderr,
                                          "Bad regex in %s: line %d - %s\n",
-                                         config->filter, lineno, s);
+                                         filename, lineno, s);
                                 exit (EX_DATAERR);
                         }
                 }
@@ -126,7 +120,7 @@ void filter_init (void)
                 oom:;
                         fprintf (stderr,
                                  "out of memory parsing filter file %s: line %d\n",
-                                 config->filter, lineno);
+                                 filename, lineno);
                         exit (EX_DATAERR);
                 }
         }
@@ -134,9 +128,58 @@ void filter_init (void)
                 perror ("fgets");
                 exit (EX_DATAERR);
         }
-        fclose (fd);
 
         already_init = 1;
+}
+
+/*
+ * Initializes a list of strings containing hosts/urls to be filtered
+ */
+void filter_init (void)
+{
+        FILE *fd;
+
+        if (fl || already_init) {
+                return;
+        }
+
+        fd = fopen (config->filter, "r");
+        if (!fd) {
+                perror ("filter file");
+                exit (EX_DATAERR);
+        }
+
+        filter_init_from_file (fd, config->filter);
+        fclose (fd);
+}
+
+/*
+ * Initializes filter from a file descriptor (for capsicum mode)
+ */
+void filter_init_from_fd (int filter_fd)
+{
+        FILE *fd;
+
+        if (fl || already_init) {
+                return;
+        }
+
+        /* Seek to beginning of file */
+        if (lseek (filter_fd, 0, SEEK_SET) < 0) {
+                fprintf (stderr, "Failed to seek filter file descriptor: %s\n",
+                        strerror (errno));
+                exit (EX_DATAERR);
+        }
+
+        fd = fdopen (dup (filter_fd), "r");
+        if (!fd) {
+                fprintf (stderr, "Failed to fdopen filter file descriptor: %s\n",
+                        strerror (errno));
+                exit (EX_DATAERR);
+        }
+
+        filter_init_from_file (fd, "filter file");
+        fclose (fd);
 }
 
 /* unlink the list */
@@ -170,6 +213,18 @@ void filter_reload (void)
                 log_message (LOG_NOTICE, "Re-reading filter file.");
                 filter_destroy ();
                 filter_init ();
+        }
+}
+
+/**
+ * reload the filter file from a file descriptor (for capsicum mode)
+ */
+void filter_reload_from_fd (int filter_fd)
+{
+        if (filter_fd >= 0) {
+                log_message (LOG_NOTICE, "Re-reading filter file from FD %d.", filter_fd);
+                filter_destroy ();
+                filter_init_from_fd (filter_fd);
         }
 }
 

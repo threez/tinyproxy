@@ -44,6 +44,10 @@ CD_reversemagic,
 CD_reversepath,
 CD_upstream,
 CD_loglevel,
+CD_sslport,
+CD_sslcertificate,
+CD_sslcertificatekey,
+CD_sslciphersuite,
 };
 
 struct config_directive_entry { const char* name; enum config_directive value; };

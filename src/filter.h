@@ -35,8 +35,10 @@ enum filter_options {
     (FILTER_OPT_TYPE_BRE | FILTER_OPT_TYPE_ERE | FILTER_OPT_TYPE_FNMATCH)
 
 extern void filter_init (void);
+extern void filter_init_from_fd (int filter_fd);
 extern void filter_destroy (void);
 extern void filter_reload (void);
+extern void filter_reload_from_fd (int filter_fd);
 extern int filter_run (const char *str);
 
 #endif

@@ -26,6 +26,10 @@
 #include "sblist.h"
 #include "acl.h"
 
+#ifdef SSL_ENABLE
+#include <openssl/ssl.h>
+#endif
+
 /*
  * Stores a HTTP header created using the AddHeader directive.
  */
@@ -110,9 +114,23 @@ struct config_s {
          * Extra headers to be added to outgoing HTTP requests.
          */
         sblist* add_headers;
+
+#ifdef SSL_ENABLE
+        /*
+         * SSL/TLS support.
+         */
+        unsigned int ssl_port;          /* Port for SSL connections */
+        char *ssl_cert_file;            /* Path to certificate file */
+        char *ssl_key_file;             /* Path to private key file */
+        char *ssl_cipher_suite;         /* Cipher suite (optional) */
+        int ssl_cert_fd;                /* File descriptor for cert (capsicum) */
+        int ssl_key_fd;                 /* File descriptor for key (capsicum) */
+        SSL_CTX *ssl_ctx;               /* Global SSL context */
+#endif /* SSL_ENABLE */
 };
 
 extern int reload_config_file (const char *config_fname, struct config_s *conf);
+extern int reload_config_file_from_fd (int config_fd, struct config_s *conf);
 
 int config_init (void);
 void free_config (struct config_s *conf);

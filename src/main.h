@@ -34,4 +34,8 @@ extern unsigned int received_sighup;    /* boolean */
 
 extern int reload_config (int reload_logging);
 
+#if defined(WITH_CASPER) && defined(FILTER_ENABLE)
+extern int filter_file_fd;  /* FD for filter file in capsicum mode */
+#endif
+
 #endif /* __MAIN_H__ */

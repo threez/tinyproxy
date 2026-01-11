@@ -103,7 +103,7 @@ fi
 
 dnl Support capsicum using libcasper for priv sep of networking code
 AH_TEMPLATE([WITH_CASPER],
-	    [Include support for using tinyproxy in capabilitiy mode.])
+	    [Include support for using tinyproxy in capability mode.])
 TP_ARG_ENABLE(capsicum,
               [Enable capsicum code (default is YES)],
               yes)
@@ -148,6 +148,37 @@ if test x"$tinyproxy_no_nsl_checks" != x"yes"; then
 fi
 
 AC_CHECK_LIB(resolv, inet_aton)
+
+dnl Include support for SSL/TLS?
+AH_TEMPLATE([SSL_ENABLE],
+            [Include support for SSL/TLS encrypted connections.])
+TP_ARG_ENABLE(ssl,
+              [Enable SSL/TLS support for HTTPS proxy (default is YES)],
+              yes)
+if test x"$ssl_enabled" = x"yes"; then
+    dnl Check for OpenSSL/LibreSSL
+    PKG_CHECK_MODULES([SSL], [libssl >= 1.1.0 libcrypto >= 1.1.0], [
+        AC_DEFINE(SSL_ENABLE)
+        ADDITIONAL_OBJECTS="$ADDITIONAL_OBJECTS ssl.o"
+    ], [
+        dnl Fallback to manual library detection
+        AC_CHECK_LIB([crypto], [ERR_get_error], [
+            AC_CHECK_LIB([ssl], [SSL_library_init], [
+                AC_DEFINE(SSL_ENABLE)
+                ADDITIONAL_OBJECTS="$ADDITIONAL_OBJECTS ssl.o"
+                SSL_LIBS="-lssl -lcrypto"
+            ], [
+                AC_MSG_ERROR([SSL support requires OpenSSL or LibreSSL libraries.
+Use --disable-ssl to build without SSL support.])
+            ], [-lcrypto])
+        ], [
+            AC_MSG_ERROR([SSL support requires libcrypto from OpenSSL or LibreSSL.
+Use --disable-ssl to build without SSL support.])
+        ])
+    ])
+fi
+AC_SUBST(SSL_CFLAGS)
+AC_SUBST(SSL_LIBS)
 
 dnl
 dnl Checks for headers

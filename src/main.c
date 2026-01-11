@@ -46,6 +46,11 @@
 #include "utils.h"
 #include "cap.h"
 
+#ifdef SSL_ENABLE
+#include "ssl.h"
+#include <openssl/rand.h>
+#endif
+
 /*
  * Global Structures
  */
@@ -58,6 +63,10 @@ unsigned int received_sighup = FALSE;   /* boolean */
 cap_rights_t rights;
 cap_channel_t *cap_net = NULL, *cap_log = NULL, *cap_in = NULL;
 cap_net_limit_t *limit = NULL;
+static int config_file_fd = -1;  /* FD for config file (capsicum mode) */
+#ifdef FILTER_ENABLE
+int filter_file_fd = -1;  /* FD for filter file (capsicum mode) - exported */
+#endif
 #endif /* ifdef WITH_CASPER */
 
 static struct config_s*
@@ -120,6 +129,7 @@ display_usage (void)
                 "  -h        Display this usage information.\n"
                 "  -v        Display version information.\n");
 
+        /* Display the modes compiled into tinyproxy */
         printf ("\nFeatures compiled in:\n");
 
 #ifdef XTINYPROXY_ENABLE
@@ -151,6 +161,11 @@ display_usage (void)
         printf ("    Upstream proxy support\n");
         features++;
 #endif /* UPSTREAM_SUPPORT */
+
+#ifdef SSL_ENABLE
+        printf ("    SSL/TLS support\n");
+        features++;
+#endif /* SSL_ENABLE */
 
 #ifdef WITH_CASPER
         printf ("    Capsicum support\n");
@@ -272,11 +287,58 @@ int reload_config (int reload_logging)
 
         if (reload_logging) shutdown_logging ();
 
-        ret = reload_config_file (config_file, c_next);
+#ifdef WITH_CASPER
+        /* Use FD-based reload if in capsicum mode */
+        if (config_file_fd >= 0) {
+                ret = reload_config_file_from_fd (config_file_fd, c_next);
+        } else
+#endif
+        {
+                ret = reload_config_file (config_file, c_next);
+        }
 
         if (ret == 0) {
-                if(config) free_config (config);
-                config = c_next;
+#ifdef SSL_ENABLE
+                /* Copy SSL FDs from old config if available (capsicum mode) */
+                if (config && config->ssl_cert_fd >= 0) {
+                        c_next->ssl_cert_fd = config->ssl_cert_fd;
+                        c_next->ssl_key_fd = config->ssl_key_fd;
+                        /* Prevent old config from closing FDs */
+                        config->ssl_cert_fd = -1;
+                        config->ssl_key_fd = -1;
+                }
+
+                /* Create new SSL context if SSL is configured */
+                if (c_next->ssl_port > 0) {
+                        if (!c_next->ssl_cert_file || !c_next->ssl_key_file) {
+                                log_message(LOG_ERR,
+                                           "SSLPort configured but certificate/key not specified");
+                                ret = -1;
+                        } else {
+                                /* Use FD-based context if FDs are available (capsicum mode) */
+                                if (c_next->ssl_cert_fd >= 0 && c_next->ssl_key_fd >= 0) {
+                                        c_next->ssl_ctx = ssl_context_create_from_fds(
+                                                c_next->ssl_cert_fd,
+                                                c_next->ssl_key_fd,
+                                                c_next->ssl_cipher_suite);
+                                } else {
+                                        c_next->ssl_ctx = ssl_context_create(
+                                                c_next->ssl_cert_file,
+                                                c_next->ssl_key_file,
+                                                c_next->ssl_cipher_suite);
+                                }
+                                if (!c_next->ssl_ctx) {
+                                        log_message(LOG_ERR,
+                                                   "Failed to create SSL context");
+                                        ret = -1;
+                                }
+                        }
+                }
+#endif
+                if (ret == 0) {
+                        if(config) free_config (config);
+                        config = c_next;
+                }
         }
 
         ret2 = reload_logging ? setup_logging () : 0;
@@ -317,6 +379,14 @@ main (int argc, char **argv)
                 exit (EX_SOFTWARE);
         }
 
+#ifdef SSL_ENABLE
+        /* Initialize SSL library */
+        if (ssl_init() < 0) {
+                fprintf(stderr, "ERROR: SSL initialization failed\n");
+                exit (EX_SOFTWARE);
+        }
+#endif
+
         config_file = SYSCONFDIR "/tinyproxy.conf";
 
         while ((opt = getopt (argc, argv, "c:vdh")) != EOF) {
@@ -343,13 +413,84 @@ main (int argc, char **argv)
                 }
         }
 
-        #ifdef WITH_CASPER
-        cap_begin();
-        #endif /* ifdef WITH_CASPER */
+        /* Initialize SSL FD fields to -1 */
+#ifdef SSL_ENABLE
+        configs[0].ssl_cert_fd = -1;
+        configs[0].ssl_key_fd = -1;
+        configs[1].ssl_cert_fd = -1;
+        configs[1].ssl_key_fd = -1;
+#endif
 
         if (reload_config(0)) {
                 exit (EX_SOFTWARE);
         }
+
+#if defined(SSL_ENABLE) && defined(WITH_CASPER)
+        /* Open certificate and key files before entering capsicum mode */
+        if (config->ssl_port > 0) {
+                if (!config->ssl_cert_file || !config->ssl_key_file) {
+                        fprintf(stderr, "ERROR: SSLPort configured but SSLCertificate "
+                                       "or SSLCertificateKey not specified\n");
+                        exit (EX_SOFTWARE);
+                }
+
+                /* Open certificate file */
+                config->ssl_cert_fd = open(config->ssl_cert_file, O_RDONLY);
+                if (config->ssl_cert_fd < 0) {
+                        fprintf(stderr, "ERROR: Failed to open certificate file %s: %s\n",
+                               config->ssl_cert_file, strerror(errno));
+                        exit (EX_SOFTWARE);
+                }
+
+                /* Open private key file */
+                config->ssl_key_fd = open(config->ssl_key_file, O_RDONLY);
+                if (config->ssl_key_fd < 0) {
+                        fprintf(stderr, "ERROR: Failed to open private key file %s: %s\n",
+                               config->ssl_key_file, strerror(errno));
+                        close(config->ssl_cert_fd);
+                        exit (EX_SOFTWARE);
+                }
+
+                log_message(LOG_INFO,
+                           "Opened SSL certificate and key files (FD %d, %d) for capsicum",
+                           config->ssl_cert_fd, config->ssl_key_fd);
+        }
+#endif
+
+#ifdef SSL_ENABLE
+        /* Pre-seed OpenSSL entropy before entering capsicum mode */
+        RAND_poll();
+#endif
+
+#ifdef WITH_CASPER
+        /* Open config file before entering capsicum mode */
+        config_file_fd = open(config_file, O_RDONLY);
+        if (config_file_fd < 0) {
+                fprintf(stderr, "ERROR: Failed to open config file %s: %s\n",
+                       config_file, strerror(errno));
+                exit (EX_SOFTWARE);
+        }
+        log_message(LOG_INFO,
+                   "Opened config file (FD %d) for capsicum mode",
+                   config_file_fd);
+
+#ifdef FILTER_ENABLE
+        /* Open filter file before entering capsicum mode */
+        if (config->filter) {
+                filter_file_fd = open(config->filter, O_RDONLY);
+                if (filter_file_fd < 0) {
+                        fprintf(stderr, "ERROR: Failed to open filter file %s: %s\n",
+                               config->filter, strerror(errno));
+                        exit (EX_SOFTWARE);
+                }
+                log_message(LOG_INFO,
+                           "Opened filter file (FD %d) for capsicum mode",
+                           filter_file_fd);
+        }
+#endif
+
+        cap_begin();
+#endif /* ifdef WITH_CASPER */
 
         init_stats ();
 
@@ -373,8 +514,15 @@ main (int argc, char **argv)
         setup_sig(SIGPIPE, SIG_IGN, "SIGPIPE", argv[0]);
 
 #ifdef FILTER_ENABLE
-        if (config->filter)
-                filter_init ();
+        if (config->filter) {
+#if defined(WITH_CASPER) && defined(FILTER_ENABLE)
+                /* Use FD-based init if in capsicum mode */
+                if (filter_file_fd >= 0)
+                        filter_init_from_fd (filter_file_fd);
+                else
+#endif
+                        filter_init ();
+        }
 #endif /* FILTER_ENABLE */
 
         /* Start listening on the selected port. */

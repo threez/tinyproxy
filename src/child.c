@@ -35,10 +35,34 @@
 #include "loop.h"
 #include "conns.h"
 #include "mypoll.h"
-#include "cap.h"
 #include <pthread.h>
 
+#ifdef SSL_ENABLE
+#include "ssl.h"
+#endif
+
 static sblist* listen_fds;
+#ifdef SSL_ENABLE
+static sblist* ssl_listen_fds; /* Track which fds are for SSL */
+
+/* Check if a listener fd is for SSL connections */
+static int is_ssl_listener(int fd)
+{
+        size_t i;
+        int *ssl_fd;
+
+        if (!ssl_listen_fds)
+                return 0;
+
+        for (i = 0; i < sblist_getsize(ssl_listen_fds); i++) {
+                ssl_fd = sblist_get(ssl_listen_fds, i);
+                if (ssl_fd && *ssl_fd == fd)
+                        return 1;
+        }
+
+        return 0;
+}
+#endif
 
 struct client {
         union sockaddr_union addr;
@@ -96,15 +120,7 @@ void child_main_loop (void)
                 int *fd = sblist_get(listen_fds, i);
                 fds[i].fd = *fd;
                 fds[i].events |= MYPOLL_READ;
-
-        #ifdef WITH_CASPER
-                cap_server_socket(fds[i].fd);
-        #endif /* ifdef WITH_CASPER */
         }
-
-        #ifdef WITH_CASPER
-        cap_start(config->syslog);
-        #endif /* ifdef WITH_CASPER */
 
         /*
          * We have to wait for connections on multiple fds,
@@ -133,7 +149,13 @@ void child_main_loop (void)
                         reload_config (1);
 
 #ifdef FILTER_ENABLE
-                        filter_reload ();
+#if defined(WITH_CASPER) && defined(FILTER_ENABLE)
+                        /* Use FD-based reload if in capsicum mode */
+                        if (filter_file_fd >= 0)
+                                filter_reload_from_fd (filter_file_fd);
+                        else
+#endif
+                                filter_reload ();
 #endif /* FILTER_ENABLE */
 
                         received_sighup = FALSE;
@@ -209,6 +231,23 @@ oom:
 
                 conn_struct_init(&child->conn);
                 child->conn.client_fd = connfd;
+
+#ifdef SSL_ENABLE
+                /* Check if this is an SSL connection and perform handshake */
+                if (is_ssl_listener(listenfd)) {
+                        child->conn.client_ssl.is_ssl = 1;
+                        if (ssl_accept_connection(&child->conn.client_ssl, connfd,
+                                                  config->ssl_ctx) < 0) {
+                                log_message(LOG_ERR,
+                                           "SSL handshake failed for connection");
+                                close(connfd);
+                                sblist_delete(childs, sblist_getsize(childs) - 1);
+                                safefree(child);
+                                continue;
+                        }
+                        log_message(LOG_INFO, "SSL connection established");
+                }
+#endif
 
                 memcpy(&child->client.addr, &cliaddr_storage, sizeof(cliaddr_storage));
 
@@ -306,6 +345,54 @@ int child_listening_sockets(sblist *listen_addrs, uint16_t port)
                         return ret;
                 }
         }
+
+#ifdef SSL_ENABLE
+        /* Create SSL listeners if SSL is configured */
+        if (config->ssl_port > 0 && config->ssl_ctx) {
+                if (ssl_listen_fds == NULL) {
+                        ssl_listen_fds = sblist_new(sizeof(int), 16);
+                        if (ssl_listen_fds == NULL) {
+                                log_message(LOG_ERR, "Could not create SSL listen fds list");
+                                return -1;
+                        }
+                }
+
+                if (!listen_addrs || !sblist_getsize(listen_addrs)) {
+                        /* Listen on wildcard for SSL */
+                        ret = listen_sock(NULL, config->ssl_port, ssl_listen_fds);
+                        if (ret != 0) {
+                                log_message(LOG_ERR, "Could not create SSL listener");
+                                return ret;
+                        }
+                } else {
+                        /* Listen on specific addresses for SSL */
+                        for (i = 0; i < sblist_getsize(listen_addrs); i++) {
+                                char **addr = sblist_get(listen_addrs, i);
+                                if (!addr || !*addr)
+                                        continue;
+
+                                ret = listen_sock(*addr, config->ssl_port, ssl_listen_fds);
+                                if (ret != 0) {
+                                        log_message(LOG_ERR,
+                                                   "Could not create SSL listener on %s:%d",
+                                                   *addr, config->ssl_port);
+                                        return ret;
+                                }
+                        }
+                }
+
+                /* Add SSL fds to main listen_fds list */
+                for (i = 0; i < sblist_getsize(ssl_listen_fds); i++) {
+                        int *ssl_fd = sblist_get(ssl_listen_fds, i);
+                        if (ssl_fd && !sblist_add(listen_fds, ssl_fd)) {
+                                log_message(LOG_ERR, "Could not add SSL fd to listen list");
+                                return -1;
+                        }
+                }
+
+                log_message(LOG_INFO, "SSL support enabled on port %d", config->ssl_port);
+        }
+#endif
 
         return 0;
 }

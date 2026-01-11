@@ -40,6 +40,10 @@
 #include "basicauth.h"
 #include "conf-tokens.h"
 
+#ifdef SSL_ENABLE
+#include "ssl.h"
+#endif
+
 #ifdef LINE_MAX
 #define TP_LINE_MAX LINE_MAX
 #else
@@ -167,6 +171,13 @@ static HANDLE_FUNC (handle_xtinyproxy);
 static HANDLE_FUNC (handle_upstream);
 #endif
 
+#ifdef SSL_ENABLE
+static HANDLE_FUNC (handle_sslport);
+static HANDLE_FUNC (handle_sslcertificate);
+static HANDLE_FUNC (handle_sslcertificatekey);
+static HANDLE_FUNC (handle_sslciphersuite);
+#endif
+
 static void config_free_regex (void);
 
 /*
@@ -255,6 +266,13 @@ struct {
                      "(" IP "|" "\\[(" IPV6 ")\\]" "|" ALNUM ")"
                      ":" INT "(" WS STR ")?" ")", handle_upstream),
 #endif
+#ifdef SSL_ENABLE
+        /* SSL/TLS support */
+        STDCONF (sslport, INT, handle_sslport),
+        STDCONF (sslcertificate, STR, handle_sslcertificate),
+        STDCONF (sslcertificatekey, STR, handle_sslcertificatekey),
+        STDCONF (sslciphersuite, STR, handle_sslciphersuite),
+#endif
         /* loglevel */
         STDCONF (loglevel, "(critical|error|warning|notice|connect|info)",
                  handle_loglevel)
@@ -335,6 +353,24 @@ void free_config (struct config_s *conf)
                        safefree(k);
                 htab_destroy (conf->anonymous_map);
         }
+
+#ifdef SSL_ENABLE
+        safefree (conf->ssl_cert_file);
+        safefree (conf->ssl_key_file);
+        safefree (conf->ssl_cipher_suite);
+        if (conf->ssl_cert_fd >= 0) {
+                close (conf->ssl_cert_fd);
+                conf->ssl_cert_fd = -1;
+        }
+        if (conf->ssl_key_fd >= 0) {
+                close (conf->ssl_key_fd);
+                conf->ssl_key_fd = -1;
+        }
+        if (conf->ssl_ctx) {
+                ssl_context_free (conf->ssl_ctx);
+                conf->ssl_ctx = NULL;
+        }
+#endif
 
         memset (conf, 0, sizeof(*conf));
 }
@@ -490,6 +526,85 @@ static void initialize_config_defaults (struct config_s *conf)
         conf->logf_name = NULL;
         conf->pidpath = NULL;
         conf->maxclients = 100;
+}
+
+/*
+ * Read the settings from a file descriptor (for capsicum mode).
+ */
+static int load_config_file_from_fd (int config_fd, struct config_s *conf)
+{
+        FILE *config_file;
+        int ret = -1;
+
+        /* Seek to beginning of file */
+        if (lseek (config_fd, 0, SEEK_SET) < 0) {
+                fprintf (stderr,
+                         "%s: Could not seek config file descriptor: %s\n",
+                         PACKAGE, strerror (errno));
+                goto done;
+        }
+
+        config_file = fdopen (dup (config_fd), "r");
+        if (!config_file) {
+                fprintf (stderr,
+                         "%s: Could not fdopen config file descriptor: %s\n",
+                         PACKAGE, strerror (errno));
+                goto done;
+        }
+
+        if (config_parse (conf, config_file)) {
+                fprintf (stderr, "Unable to parse config file. "
+                         "Not starting.\n");
+                goto done;
+        }
+
+        ret = 0;
+
+done:
+        if (config_file)
+                fclose (config_file);
+
+        return ret;
+}
+
+/**
+ * Load the configuration from a file descriptor.
+ * Used when running in capsicum mode where file paths can't be accessed.
+ */
+int reload_config_file_from_fd (int config_fd, struct config_s *conf)
+{
+        int ret;
+
+        initialize_config_defaults (conf);
+
+        ret = load_config_file_from_fd (config_fd, conf);
+        if (ret != 0) {
+                goto done;
+        }
+
+        /* Set the default values if they were not set in the config file. */
+        if (conf->port == 0) {
+                fprintf (stderr, PACKAGE ": You MUST set a Port in the "
+                         "config file.\n");
+                ret = -1;
+                goto done;
+        }
+
+        if (!conf->user && !geteuid()) {
+                log_message (LOG_WARNING, "You SHOULD set a UserName in the "
+                             "config file. Using current user instead.");
+        }
+
+        if (conf->idletimeout == 0) {
+                log_message (LOG_WARNING, "Invalid idle time setting. "
+                             "Only values greater than zero are allowed. "
+                             "Therefore setting idle timeout to %u seconds.",
+                             MAX_IDLE_TIME);
+                conf->idletimeout = MAX_IDLE_TIME;
+        }
+
+done:
+        return ret;
 }
 
 /**
@@ -1149,6 +1264,38 @@ check_err:;
         if(ube != UBE_SUCCESS)
                 CP_WARN("%s", upstream_build_error_string(ube));
         return 0;
+}
+
+#endif
+
+#ifdef SSL_ENABLE
+
+static HANDLE_FUNC (handle_sslport)
+{
+        set_int_arg (&conf->ssl_port, line, &match[2]);
+
+        if (conf->ssl_port > 65535) {
+                fprintf (stderr, "Bad port number (%d) supplied for SSLPort.\n",
+                         conf->ssl_port);
+                return 1;
+        }
+
+        return 0;
+}
+
+static HANDLE_FUNC (handle_sslcertificate)
+{
+        return set_string_arg (&conf->ssl_cert_file, line, &match[2]);
+}
+
+static HANDLE_FUNC (handle_sslcertificatekey)
+{
+        return set_string_arg (&conf->ssl_key_file, line, &match[2]);
+}
+
+static HANDLE_FUNC (handle_sslciphersuite)
+{
+        return set_string_arg (&conf->ssl_cipher_suite, line, &match[2]);
 }
 
 #endif

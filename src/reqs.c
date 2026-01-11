@@ -53,6 +53,10 @@
 #include "loop.h"
 #include "mypoll.h"
 
+#ifdef SSL_ENABLE
+#include "ssl.h"
+#endif
+
 /*
  * Maximum length of a HTTP line
  */
@@ -95,7 +99,12 @@ static int read_request_line (struct conn_s *connptr)
         ssize_t len;
 
 retry:
+#ifdef SSL_ENABLE
+        len = ssl_readline (&connptr->client_ssl, connptr->client_fd,
+                           &connptr->request_line);
+#else
         len = readline (connptr->client_fd, &connptr->request_line);
+#endif
         if (len <= 0) {
                 log_message (LOG_ERR,
                              "read_request_line: Client (file descriptor: %d) "
@@ -174,7 +183,7 @@ static int strip_return_port (char *host)
 {
         char *ptr1;
         char *ptr2;
-        unsigned port;
+        int port;
 
         ptr1 = strrchr (host, ':');
         if (ptr1 == NULL)
@@ -186,11 +195,8 @@ static int strip_return_port (char *host)
                 return 0;
 
         *ptr1++ = '\0';
-
-        port = atoi(ptr1);
-        /* check that port string is in the valid range 1-0xffff) */
-        if(strlen(ptr1) > 5 || (port & 0xffff0000)) return 0;
-
+        if (sscanf (ptr1, "%d", &port) != 1)    /* one conversion required */
+                return 0;
         return port;
 }
 
@@ -536,8 +542,13 @@ static int pull_client_data (struct conn_s *connptr, long int length, int iehack
                 return -1;
 
         do {
+#ifdef SSL_ENABLE
+                len = ssl_safe_read (&connptr->client_ssl, connptr->client_fd, buffer,
+                                    min (MAXBUFFSIZE, (unsigned long int) length));
+#else
                 len = safe_read (connptr->client_fd, buffer,
                                  min (MAXBUFFSIZE, (unsigned long int) length));
+#endif
                 if (len <= 0)
                         goto ERROR_EXIT;
 
@@ -602,7 +613,11 @@ static int pull_client_data_chunked (struct conn_s *connptr) {
 
         while(1) {
                 if (buffer) safefree(buffer);
+#ifdef SSL_ENABLE
+                len = ssl_readline (&connptr->client_ssl, connptr->client_fd, &buffer);
+#else
                 len = readline (connptr->client_fd, &buffer);
+#endif
 
                 if (len <= 0)
                         goto ERROR_EXIT;
@@ -1183,7 +1198,11 @@ retry:
         pseudomap_destroy (hashofheaders);
 
         /* Write the final blank line to signify the end of the headers */
+#ifdef SSL_ENABLE
+        if (ssl_safe_write (&connptr->client_ssl, connptr->client_fd, "\r\n", 2) < 0)
+#else
         if (safe_write (connptr->client_fd, "\r\n", 2) < 0)
+#endif
                 return -1;
 
         return 0;

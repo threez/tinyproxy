@@ -24,6 +24,10 @@
 #include "main.h"
 #include "hsearch.h"
 
+#ifdef SSL_ENABLE
+#include "ssl.h"
+#endif
+
 /*
  * Connection Definition
  */
@@ -85,6 +89,14 @@ struct conn_s {
          * Pointer to upstream proxy.
          */
         struct upstream *upstream_proxy;
+
+#ifdef SSL_ENABLE
+        /*
+         * SSL connection state for client connection.
+         * Server connections remain plain HTTP.
+         */
+        struct ssl_conn_s client_ssl;
+#endif
 };
 
 /* expects pointer to zero-initialized struct, set up struct

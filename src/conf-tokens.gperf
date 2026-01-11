@@ -59,5 +59,9 @@ reversemagic, CD_reversemagic
 reversepath, CD_reversepath
 upstream, CD_upstream
 loglevel, CD_loglevel
+sslport, CD_sslport
+sslcertificate, CD_sslcertificate
+sslcertificatekey, CD_sslcertificatekey
+sslciphersuite, CD_sslciphersuite
 %%
 

@@ -30,12 +30,22 @@
 #include "log.h"
 #include "stats.h"
 
+#ifdef SSL_ENABLE
+#include "ssl.h"
+#endif
+
 void conn_struct_init(struct conn_s *connptr) {
         connptr->error_number = -1;
         connptr->client_fd = -1;
         connptr->server_fd = -1;
         /* There is _no_ content length initially */
         connptr->content_length.server = connptr->content_length.client = -1;
+
+#ifdef SSL_ENABLE
+        /* Initialize SSL connection state */
+        connptr->client_ssl.ssl = NULL;
+        connptr->client_ssl.is_ssl = 0;
+#endif
 }
 
 int conn_init_contents (struct conn_s *connptr, const char *ipaddr,
@@ -122,6 +132,11 @@ void conn_destroy_contents (struct conn_s *connptr)
 #ifdef REVERSE_SUPPORT
         if (connptr->reversepath)
                 safefree (connptr->reversepath);
+#endif
+
+#ifdef SSL_ENABLE
+        /* Close SSL connection if active */
+        ssl_connection_close (&connptr->client_ssl);
 #endif
 
         update_stats (STAT_CLOSE);

@@ -21,7 +21,8 @@ bin_PROGRAMS = tinyproxy
 
 AM_CPPFLAGS = \
 	-DSYSCONFDIR=\"${pkgsysconfdir}\" \
-	-DLOCALSTATEDIR=\"${localstatedir}\"
+	-DLOCALSTATEDIR=\"${localstatedir}\" \
+	@SSL_CFLAGS@
 
 tinyproxy_SOURCES = \
 	hostspec.c hostspec.h \
@@ -57,10 +58,10 @@ tinyproxy_SOURCES = \
 
 EXTRA_tinyproxy_SOURCES = filter.c filter.h \
 	reverse-proxy.c reverse-proxy.h \
-	cap.c cap.h \
-	transparent-proxy.c transparent-proxy.h
+	transparent-proxy.c transparent-proxy.h \
+	ssl.c ssl.h
 tinyproxy_DEPENDENCIES = @ADDITIONAL_OBJECTS@
-tinyproxy_LDADD = @ADDITIONAL_OBJECTS@ -lpthread
+tinyproxy_LDADD = @ADDITIONAL_OBJECTS@ @SSL_LIBS@ -lpthread
 
 if HAVE_GPERF
 conf-tokens.c: conf-tokens-gperf.inc
