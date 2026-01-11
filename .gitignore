@@ -21,3 +21,7 @@ cscope.out
 compile
 *~
 tags
+
+# Test artifacts
+tests/env/
+tests/env.old/
