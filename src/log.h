@@ -110,4 +110,7 @@ extern void set_log_level (int level);
 extern int setup_logging (void);
 extern void shutdown_logging (void);
 
+/* Runtime debug output - controlled by -D flag */
+extern void debugf (const char *fmt, ...);
+
 #endif

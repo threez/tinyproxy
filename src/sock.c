@@ -36,6 +36,10 @@
 #include "loop.h"
 #include "sblist.h"
 
+#ifdef WITH_CASPER
+#include "cap.h"
+#endif
+
 /*
  * Return a human readable error for getaddrinfo() and getnameinfo().
  */
@@ -151,7 +155,16 @@ int opensock (const char *host, int port, const char *bind_to)
 
         snprintf (portstr, sizeof (portstr), "%d", port);
 
+#ifdef WITH_CASPER
+        /* Use Casper service if available, otherwise fall back to getaddrinfo */
+        if (cap_net != NULL) {
+                n = cap_getaddrinfo (cap_net, host, portstr, &hints, &res);
+        } else {
+                n = getaddrinfo (host, portstr, &hints, &res);
+        }
+#else
         n = getaddrinfo (host, portstr, &hints, &res);
+#endif
         if (n != 0) {
                 log_message (LOG_ERR,
                              "opensock: Could not retrieve address info for %s:%d: %s", host, port, get_gai_error (n));

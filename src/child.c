@@ -37,6 +37,10 @@
 #include "mypoll.h"
 #include <pthread.h>
 
+#ifdef WITH_CASPER
+#include "cap.h"
+#endif
+
 #ifdef SSL_ENABLE
 #include "ssl.h"
 #endif
@@ -122,6 +126,17 @@ void child_main_loop (void)
                 fds[i].events |= MYPOLL_READ;
         }
 
+#ifdef WITH_CASPER
+        /* Apply capability rights to server listen sockets */
+        for (i = 0; i < nfds; i++) {
+                int *fd = sblist_get(listen_fds, i);
+                cap_server_socket(*fd);
+        }
+
+        /* Enter capability mode and initialize Casper services */
+        cap_start(config->syslog);
+#endif
+
         /*
          * We have to wait for connections on multiple fds,
          * so use select/poll/whatever.
@@ -201,6 +216,7 @@ void child_main_loop (void)
                 clilen = sizeof(cliaddr_storage);
                 connfd = accept (listenfd, cliaddr, &clilen);
 
+                debugf("accept() returned fd=%d from listenfd=%d\n", connfd, listenfd);
 
                 /*
                  * Make sure no error occurred...
@@ -235,6 +251,7 @@ oom:
 #ifdef SSL_ENABLE
                 /* Check if this is an SSL connection and perform handshake */
                 if (is_ssl_listener(listenfd)) {
+                        debugf("SSL listener detected, initiating SSL handshake on fd=%d\n", connfd);
                         child->conn.client_ssl.is_ssl = 1;
                         if (ssl_accept_connection(&child->conn.client_ssl, connfd,
                                                   config->ssl_ctx) < 0) {
@@ -245,10 +262,12 @@ oom:
                                 safefree(child);
                                 continue;
                         }
+                        debugf("SSL handshake successful on fd=%d\n", connfd);
                         log_message(LOG_INFO, "SSL connection established");
                 }
 #endif
 
+                debugf("Starting thread to handle connection on fd=%d\n", connfd);
                 memcpy(&child->client.addr, &cliaddr_storage, sizeof(cliaddr_storage));
 
                 attrp = 0;

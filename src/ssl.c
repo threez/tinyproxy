@@ -426,9 +426,12 @@ ssl_accept_connection (struct ssl_conn_s *ssl_conn, int fd, SSL_CTX *ctx)
         assert (fd >= 0);
         assert (ctx != NULL);
 
+        debugf("ssl_accept_connection: starting SSL handshake on fd=%d\n", fd);
+
         /* Create SSL structure */
         ssl_conn->ssl = SSL_new (ctx);
         if (!ssl_conn->ssl) {
+                debugf("ssl_accept_connection: SSL_new() failed on fd=%d\n", fd);
                 log_message (LOG_ERR, "Failed to create SSL structure");
                 ssl_log_errors ("SSL_new");
                 return -1;
@@ -444,9 +447,12 @@ ssl_accept_connection (struct ssl_conn_s *ssl_conn, int fd, SSL_CTX *ctx)
         }
 
         /* Perform SSL handshake */
+        debugf("ssl_accept_connection: calling SSL_accept() on fd=%d\n", fd);
         ret = SSL_accept (ssl_conn->ssl);
         if (ret != 1) {
                 ssl_err = SSL_get_error (ssl_conn->ssl, ret);
+                debugf("ssl_accept_connection: SSL_accept() failed on fd=%d, ret=%d, ssl_err=%d\n",
+                       fd, ret, ssl_err);
 
                 switch (ssl_err) {
                 case SSL_ERROR_ZERO_RETURN:
@@ -491,6 +497,7 @@ ssl_accept_connection (struct ssl_conn_s *ssl_conn, int fd, SSL_CTX *ctx)
                 return -1;
         }
 
+        debugf("ssl_accept_connection: SSL handshake successful on fd=%d\n", fd);
         return 0;
 }
 

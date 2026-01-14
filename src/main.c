@@ -58,6 +58,7 @@ struct config_s *config;
 static struct config_s configs[2];
 static const char* config_file;
 unsigned int received_sighup = FALSE;   /* boolean */
+unsigned int debug_enabled = FALSE;     /* boolean - runtime debug flag */
 
 #ifdef WITH_CASPER
 cap_rights_t rights;
@@ -125,6 +126,7 @@ display_usage (void)
         printf ("\n"
                 "Options are:\n"
                 "  -d        Do not daemonize (run in foreground).\n"
+                "  -D        Enable debug output to stderr.\n"
                 "  -c FILE   Use an alternate configuration file.\n"
                 "  -h        Display this usage information.\n"
                 "  -v        Display version information.\n");
@@ -283,6 +285,8 @@ int reload_config (int reload_logging)
         int ret, ret2;
         struct config_s *c_next = get_next_config();
 
+        debugf("reload_config() entry, reload_logging=%d\n", reload_logging);
+
         log_message (LOG_NOTICE, "Reloading config file (%s)", config_file);
 
         if (reload_logging) shutdown_logging ();
@@ -290,17 +294,28 @@ int reload_config (int reload_logging)
 #ifdef WITH_CASPER
         /* Use FD-based reload if in capsicum mode */
         if (config_file_fd >= 0) {
+                debugf("Using FD-based config reload (capsicum mode)\n");
                 ret = reload_config_file_from_fd (config_file_fd, c_next);
         } else
 #endif
         {
+                debugf("Using file-based config reload\n");
                 ret = reload_config_file (config_file, c_next);
         }
 
+        debugf("reload_config_file returned %d\n", ret);
+
         if (ret == 0) {
 #ifdef SSL_ENABLE
+                debugf("SSL_ENABLE defined, checking SSL config\n");
+
+                /* Initialize FDs to -1 if not set (reload_config_file may have zero-initialized them) */
+                if (c_next->ssl_cert_fd == 0) c_next->ssl_cert_fd = -1;
+                if (c_next->ssl_key_fd == 0) c_next->ssl_key_fd = -1;
+
                 /* Copy SSL FDs from old config if available (capsicum mode) */
                 if (config && config->ssl_cert_fd >= 0) {
+                        debugf("Copying SSL FDs from old config\n");
                         c_next->ssl_cert_fd = config->ssl_cert_fd;
                         c_next->ssl_key_fd = config->ssl_key_fd;
                         /* Prevent old config from closing FDs */
@@ -309,27 +324,41 @@ int reload_config (int reload_logging)
                 }
 
                 /* Create new SSL context if SSL is configured */
+                debugf("c_next->ssl_port=%d\n", c_next->ssl_port);
                 if (c_next->ssl_port > 0) {
+                        debugf("SSL port configured, cert_file='%s', key_file='%s'\n",
+                               c_next->ssl_cert_file ? c_next->ssl_cert_file : "(null)",
+                               c_next->ssl_key_file ? c_next->ssl_key_file : "(null)");
                         if (!c_next->ssl_cert_file || !c_next->ssl_key_file) {
                                 log_message(LOG_ERR,
                                            "SSLPort configured but certificate/key not specified");
+                                fprintf(stderr, "ERROR: SSL cert/key not specified\n");
+                                fflush(stderr);
                                 ret = -1;
                         } else {
+                                debugf("Creating SSL context\n");
                                 /* Use FD-based context if FDs are available (capsicum mode) */
                                 if (c_next->ssl_cert_fd >= 0 && c_next->ssl_key_fd >= 0) {
+                                        debugf("Using FD-based SSL context (cert_fd=%d, key_fd=%d)\n",
+                                               c_next->ssl_cert_fd, c_next->ssl_key_fd);
                                         c_next->ssl_ctx = ssl_context_create_from_fds(
                                                 c_next->ssl_cert_fd,
                                                 c_next->ssl_key_fd,
                                                 c_next->ssl_cipher_suite);
                                 } else {
+                                        debugf("Using file-based SSL context (cert=%s, key=%s)\n",
+                                               c_next->ssl_cert_file, c_next->ssl_key_file);
                                         c_next->ssl_ctx = ssl_context_create(
                                                 c_next->ssl_cert_file,
                                                 c_next->ssl_key_file,
                                                 c_next->ssl_cipher_suite);
                                 }
+                                debugf("ssl_context_create returned %p\n", (void*)c_next->ssl_ctx);
                                 if (!c_next->ssl_ctx) {
                                         log_message(LOG_ERR,
                                                    "Failed to create SSL context");
+                                        fprintf(stderr, "ERROR: Failed to create SSL context\n");
+                                        fflush(stderr);
                                         ret = -1;
                                 }
                         }
@@ -365,6 +394,8 @@ main (int argc, char **argv)
 {
         int opt, daemonized = TRUE;
 
+        debugf("main() starting, argc=%d\n", argc);
+
         srand(time(NULL)); /* for hashmap seeds */
 
         /* Only allow u+rw bits. This may be required for some versions
@@ -374,22 +405,27 @@ main (int argc, char **argv)
 
         log_message (LOG_NOTICE, "Initializing " PACKAGE " ...");
 
+        debugf("Before config_init()\n");
         if (config_init()) {
                 fprintf(stderr, "ERROR: config_init() failed\n");
                 exit (EX_SOFTWARE);
         }
+        debugf("After config_init()\n");
 
 #ifdef SSL_ENABLE
         /* Initialize SSL library */
+        debugf("Before ssl_init()\n");
         if (ssl_init() < 0) {
                 fprintf(stderr, "ERROR: SSL initialization failed\n");
                 exit (EX_SOFTWARE);
         }
+        debugf("After ssl_init()\n");
 #endif
 
         config_file = SYSCONFDIR "/tinyproxy.conf";
 
-        while ((opt = getopt (argc, argv, "c:vdh")) != EOF) {
+        debugf("Before getopt loop\n");
+        while ((opt = getopt (argc, argv, "c:vdDh")) != EOF) {
                 switch (opt) {
                 case 'v':
                         display_version ();
@@ -397,6 +433,10 @@ main (int argc, char **argv)
 
                 case 'd':
                         daemonized = FALSE;
+                        break;
+
+                case 'D':
+                        debug_enabled = TRUE;
                         break;
 
                 case 'c':
@@ -413,48 +453,70 @@ main (int argc, char **argv)
                 }
         }
 
-        /* Initialize SSL FD fields to -1 */
+        debugf("After getopt loop, config_file=%s, daemonized=%d\n", config_file, daemonized);
+
+        /* Initialize SSL FD fields to -1 BEFORE first reload_config */
 #ifdef SSL_ENABLE
+        debugf("Initializing SSL FDs to -1\n");
         configs[0].ssl_cert_fd = -1;
         configs[0].ssl_key_fd = -1;
         configs[1].ssl_cert_fd = -1;
         configs[1].ssl_key_fd = -1;
 #endif
 
+        debugf("Before reload_config(0)\n");
         if (reload_config(0)) {
+                fprintf(stderr, "ERROR: reload_config(0) failed\n");
+                fflush(stderr);
                 exit (EX_SOFTWARE);
         }
+        debugf("After reload_config(0)\n");
+
+        debugf("About to check SSL_ENABLE and WITH_CASPER conditions\n");
 
 #if defined(SSL_ENABLE) && defined(WITH_CASPER)
         /* Open certificate and key files before entering capsicum mode */
+        debugf("SSL_ENABLE and WITH_CASPER defined, ssl_port=%d\n", config->ssl_port);
         if (config->ssl_port > 0) {
+                debugf("ssl_cert_file='%s', ssl_key_file='%s'\n",
+                       config->ssl_cert_file ? config->ssl_cert_file : "(null)",
+                       config->ssl_key_file ? config->ssl_key_file : "(null)");
                 if (!config->ssl_cert_file || !config->ssl_key_file) {
                         fprintf(stderr, "ERROR: SSLPort configured but SSLCertificate "
                                        "or SSLCertificateKey not specified\n");
+                        fflush(stderr);
                         exit (EX_SOFTWARE);
                 }
+                debugf("Certificate and key files configured, proceeding to open\n");
 
                 /* Open certificate file */
+                debugf("Attempting to open SSL cert file: %s\n", config->ssl_cert_file);
                 config->ssl_cert_fd = open(config->ssl_cert_file, O_RDONLY);
                 if (config->ssl_cert_fd < 0) {
                         fprintf(stderr, "ERROR: Failed to open certificate file %s: %s\n",
                                config->ssl_cert_file, strerror(errno));
+                        fflush(stderr);
                         exit (EX_SOFTWARE);
                 }
+                debugf("Successfully opened SSL cert file (FD %d)\n", config->ssl_cert_fd);
 
                 /* Open private key file */
+                debugf("Attempting to open SSL key file: %s\n", config->ssl_key_file);
                 config->ssl_key_fd = open(config->ssl_key_file, O_RDONLY);
                 if (config->ssl_key_fd < 0) {
                         fprintf(stderr, "ERROR: Failed to open private key file %s: %s\n",
                                config->ssl_key_file, strerror(errno));
+                        fflush(stderr);
                         close(config->ssl_cert_fd);
                         exit (EX_SOFTWARE);
                 }
+                debugf("Successfully opened SSL key file (FD %d)\n", config->ssl_key_fd);
 
                 log_message(LOG_INFO,
                            "Opened SSL certificate and key files (FD %d, %d) for capsicum",
                            config->ssl_cert_fd, config->ssl_key_fd);
         }
+        debugf("Finished SSL/Casper section\n");
 #endif
 
 #ifdef SSL_ENABLE

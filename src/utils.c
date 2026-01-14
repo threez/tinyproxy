@@ -30,6 +30,9 @@
 #include "http-message.h"
 #include "log.h"
 #include "utils.h"
+#ifdef SSL_ENABLE
+#include "ssl.h"
+#endif
 
 /*
  * Build the data for a complete HTTP & HTML message for the client.
@@ -45,6 +48,11 @@ send_http_message (struct conn_s *connptr, int http_code,
         };
 
         http_message_t msg;
+        char timebuf[30];
+        time_t global_time;
+        struct tm tm_buf;
+        char *body_buf = NULL;
+        int ret = 0;
 
         msg = http_message_create (http_code, error_title);
         if (msg == NULL)
@@ -52,10 +60,45 @@ send_http_message (struct conn_s *connptr, int http_code,
 
         http_message_add_headers (msg, headers, 3);
         http_message_set_body (msg, message, strlen (message));
-        http_message_send (msg, connptr->client_fd);
+
+        /* Build complete HTTP response */
+        global_time = time (NULL);
+        strftime (timebuf, sizeof (timebuf), "%a, %d %b %Y %H:%M:%S GMT",
+                  gmtime_r (&global_time, &tm_buf));
+
+        /* Build response string */
+        ret = asprintf (&body_buf,
+                "HTTP/1.0 %d %s\r\n"
+                "%s\r\n"
+                "%s\r\n"
+                "%s\r\n"
+                "Date: %s\r\n"
+                "Content-length: %lu\r\n"
+                "\r\n"
+                "%s",
+                http_code, error_title,
+                headers[0], headers[1], headers[2],
+                timebuf,
+                (unsigned long) strlen (message),
+                message);
+
+        if (ret < 0 || !body_buf) {
+                http_message_destroy (msg);
+                return -1;
+        }
+
+        /* Write using SSL-aware function */
+#ifdef SSL_ENABLE
+        ret = ssl_safe_write (&connptr->client_ssl, connptr->client_fd,
+                             body_buf, strlen (body_buf));
+#else
+        ret = safe_write (connptr->client_fd, body_buf, strlen (body_buf));
+#endif
+
+        free (body_buf);
         http_message_destroy (msg);
 
-        return 0;
+        return (ret < 0) ? -1 : 0;
 }
 
 /*

@@ -310,16 +310,48 @@ establish_http_connection (struct conn_s *connptr, struct request_s *request)
 }
 
 /*
+ * SSL-aware version of write_message() that formats and writes to client_fd.
+ * Uses SSL encryption if the client connection is SSL-enabled.
+ */
+static int write_message_ssl (struct conn_s *connptr, const char *fmt, ...)
+{
+        va_list ap;
+        char *buf = NULL;
+        int n;
+        ssize_t ret;
+
+        va_start(ap, fmt);
+        n = vasprintf(&buf, fmt, ap);
+        va_end(ap);
+
+        if (n < 0 || !buf)
+                return -1;
+
+        /* Write using SSL-aware function */
+#ifdef SSL_ENABLE
+        debugf("write_message_ssl: is_ssl=%d, fd=%d, writing %d bytes\n",
+               connptr->client_ssl.is_ssl, connptr->client_fd, n);
+        ret = ssl_safe_write(&connptr->client_ssl, connptr->client_fd, buf, n);
+        debugf("write_message_ssl: ssl_safe_write returned %zd\n", ret);
+#else
+        ret = safe_write(connptr->client_fd, buf, n);
+#endif
+        free(buf);
+
+        return (ret < 0) ? -1 : 0;
+}
+
+/*
  * Send the appropriate response to the client to establish a
  * connection via CONNECT method.
  */
 static int send_connect_method_response (struct conn_s *connptr)
 {
-        return write_message (connptr->client_fd,
-                              "HTTP/1.%u 200 Connection established\r\n"
-                              "Proxy-agent: " PACKAGE "\r\n"
-                              "\r\n", connptr->protocol.major != 1 ? 0 :
-                                      connptr->protocol.minor);
+        return write_message_ssl(connptr,
+                                "HTTP/1.%u 200 Connection established\r\n"
+                                "Proxy-agent: " PACKAGE "\r\n"
+                                "\r\n", connptr->protocol.major != 1 ? 0 :
+                                        connptr->protocol.minor);
 }
 
 /*
@@ -693,8 +725,11 @@ add_header_to_connection (pseudomap *hashofheaders, char *header, size_t len)
 
 /*
  * Read all the headers from the stream
+ * fd: file descriptor to read from
+ * use_ssl: if non-zero, use SSL for reading (only valid for client_fd)
  */
-static int get_all_headers (int fd, pseudomap *hashofheaders)
+static int get_all_headers (struct conn_s *connptr, int fd, int use_ssl,
+                            pseudomap *hashofheaders)
 {
         char *line = NULL;
         char *header = NULL;
@@ -704,14 +739,26 @@ static int get_all_headers (int fd, pseudomap *hashofheaders)
         ssize_t len = 0;
         unsigned int double_cgi = FALSE;        /* boolean */
 
+        assert (connptr != NULL);
         assert (fd >= 0);
         assert (hashofheaders != NULL);
 
         for (count = 0; count < MAX_HEADERS; count++) {
-                if ((linelen = readline (fd, &line)) <= 0) {
-                        safefree (header);
-                        safefree (line);
-                        return -1;
+#ifdef SSL_ENABLE
+                if (use_ssl) {
+                        if ((linelen = ssl_readline (&connptr->client_ssl, fd, &line)) <= 0) {
+                                safefree (header);
+                                safefree (line);
+                                return -1;
+                        }
+                } else
+#endif
+                {
+                        if ((linelen = readline (fd, &line)) <= 0) {
+                                safefree (header);
+                                safefree (line);
+                                return -1;
+                        }
                 }
 
                 /*
@@ -914,6 +961,49 @@ done:
 }
 
 /*
+ * SSL-aware version of write_via_header for client connections.
+ */
+static int
+write_via_header_ssl (struct conn_s *connptr, pseudomap *hashofheaders,
+                      unsigned int major, unsigned int minor)
+{
+        char hostname[512];
+        char *data;
+        int ret;
+
+        if (config->disable_viaheader) {
+                ret = 0;
+                goto done;
+        }
+
+        if (config->via_proxy_name) {
+                strlcpy (hostname, config->via_proxy_name, sizeof (hostname));
+        } else if (gethostname (hostname, sizeof (hostname)) < 0) {
+                strlcpy (hostname, "unknown", 512);
+        }
+
+        /*
+         * See if there is a "Via" header.  If so, again we need to do a bit
+         * of processing.
+         */
+        data = pseudomap_find (hashofheaders, "via");
+        if (data) {
+                ret = write_message_ssl (connptr,
+                                        "Via: %s, %hu.%hu %s (%s)\r\n",
+                                        data, major, minor, hostname, PACKAGE);
+
+                pseudomap_remove (hashofheaders, "via");
+        } else {
+                ret = write_message_ssl (connptr,
+                                        "Via: %hu.%hu %s (%s)\r\n",
+                                        major, minor, hostname, PACKAGE);
+        }
+
+done:
+        return ret;
+}
+
+/*
  * Here we loop through all the headers the client is sending. If we
  * are running in anonymous mode, we will _only_ send the headers listed
  * (plus a few which are required for various methods).
@@ -1082,8 +1172,9 @@ retry:
 
         /*
          * Get all the headers from the remote server in a big hash
+         * Server connections are always plain HTTP (no SSL)
          */
-        if (get_all_headers (connptr->server_fd, hashofheaders) < 0) {
+        if (get_all_headers (connptr, connptr->server_fd, 0, hashofheaders) < 0) {
                 log_message (LOG_WARNING,
                              "Could not retrieve all the headers from the remote server.");
                 pseudomap_destroy (hashofheaders);
@@ -1111,7 +1202,7 @@ retry:
         }
 
         /* Send the saved response line first */
-        ret = write_message (connptr->client_fd, "%s\r\n", response_line);
+        ret = write_message_ssl (connptr, "%s\r\n", response_line);
         safefree (response_line);
         if (ret < 0)
                 goto ERROR_EXIT;
@@ -1136,18 +1227,18 @@ retry:
         }
 
         /* Send, or add the Via header */
-        ret = write_via_header (connptr->client_fd, hashofheaders,
-                                connptr->protocol.major,
-                                connptr->protocol.minor);
+        ret = write_via_header_ssl (connptr, hashofheaders,
+                                   connptr->protocol.major,
+                                   connptr->protocol.minor);
         if (ret < 0)
                 goto ERROR_EXIT;
 
 #ifdef REVERSE_SUPPORT
         /* Write tracking cookie for the magical reverse proxy path hack */
         if (config->reversemagic && connptr->reversepath) {
-                ret = write_message (connptr->client_fd,
-                                     "Set-Cookie: " REVERSE_COOKIE
-                                     "=%s; path=/\r\n", connptr->reversepath);
+                ret = write_message_ssl (connptr,
+                                        "Set-Cookie: " REVERSE_COOKIE
+                                        "=%s; path=/\r\n", connptr->reversepath);
                 if (ret < 0)
                         goto ERROR_EXIT;
         }
@@ -1168,10 +1259,10 @@ retry:
 
                 if (reverse) {
                         ret =
-                            write_message (connptr->client_fd,
-                                           "Location: %s%s%s\r\n",
-                                           config->reversebaseurl,
-                                           (reverse->path + 1), (header + len));
+                            write_message_ssl (connptr,
+                                              "Location: %s%s%s\r\n",
+                                              config->reversebaseurl,
+                                              (reverse->path + 1), (header + len));
                         if (ret < 0)
                                 goto ERROR_EXIT;
 
@@ -1190,8 +1281,8 @@ retry:
         iter = 0;
         while ((iter = pseudomap_next(hashofheaders, iter, &data, &header))) {
 
-                ret = write_message (connptr->client_fd,
-                                     "%s: %s\r\n", data, header);
+                ret = write_message_ssl (connptr,
+                                        "%s: %s\r\n", data, header);
                 if (ret < 0)
                         goto ERROR_EXIT;
         }
@@ -1256,7 +1347,7 @@ static void relay_connection (struct conn_s *connptr)
 
                 if (fds[1].revents & MYPOLL_READ) {
                         bytes_received =
-                            read_buffer (connptr->server_fd, connptr->sbuffer);
+                            read_buffer (NULL, connptr->server_fd, connptr->sbuffer);
                         if (bytes_received < 0)
                                 break;
 
@@ -1265,21 +1356,33 @@ static void relay_connection (struct conn_s *connptr)
                                 break;
                 }
                 if ((fds[0].revents & MYPOLL_READ)
-                    && read_buffer (connptr->client_fd, connptr->cbuffer) < 0) {
+#ifdef SSL_ENABLE
+                    && read_buffer (&connptr->client_ssl, connptr->client_fd, connptr->cbuffer) < 0) {
+#else
+                    && read_buffer (NULL, connptr->client_fd, connptr->cbuffer) < 0) {
+#endif
                         break;
                 }
                 if ((fds[1].revents & MYPOLL_WRITE)
-                    && write_buffer (connptr->server_fd, connptr->cbuffer) < 0) {
+                    && write_buffer (NULL, connptr->server_fd, connptr->cbuffer) < 0) {
                         break;
                 }
                 if ((fds[0].revents & MYPOLL_WRITE)
-                    && write_buffer (connptr->client_fd, connptr->sbuffer) < 0) {
+#ifdef SSL_ENABLE
+                    && write_buffer (&connptr->client_ssl, connptr->client_fd, connptr->sbuffer) < 0) {
+#else
+                    && write_buffer (NULL, connptr->client_fd, connptr->sbuffer) < 0) {
+#endif
                         break;
                 }
         }
 
         while (buffer_size (connptr->sbuffer) > 0) {
-                if (write_buffer (connptr->client_fd, connptr->sbuffer) < 0)
+#ifdef SSL_ENABLE
+                if (write_buffer (&connptr->client_ssl, connptr->client_fd, connptr->sbuffer) < 0)
+#else
+                if (write_buffer (NULL, connptr->client_fd, connptr->sbuffer) < 0)
+#endif
                         break;
         }
         shutdown (connptr->client_fd, SHUT_WR);
@@ -1296,7 +1399,7 @@ static void relay_connection (struct conn_s *connptr)
         }
 
         while (buffer_size (connptr->cbuffer) > 0) {
-                if (write_buffer (connptr->server_fd, connptr->cbuffer) < 0)
+                if (write_buffer (NULL, connptr->server_fd, connptr->cbuffer) < 0)
                         break;
         }
 
@@ -1529,7 +1632,11 @@ get_request_entity(struct conn_s *connptr)
                log_message (LOG_INFO, "no entity");
         } else if (ret == 1 && (fds[0].revents & MYPOLL_READ)) {
                 ssize_t nread;
-                nread = read_buffer (connptr->client_fd, connptr->cbuffer);
+#ifdef SSL_ENABLE
+                nread = read_buffer (&connptr->client_ssl, connptr->client_fd, connptr->cbuffer);
+#else
+                nread = read_buffer (NULL, connptr->client_fd, connptr->cbuffer);
+#endif
                 if (nread < 0) {
                         log_message (LOG_ERR,
                                      "Error reading readable client_fd %d (%s)",
@@ -1622,6 +1729,8 @@ void handle_connection (struct conn_s *connptr, union sockaddr_union* addr)
         if (config->bindsame)
                 getsock_ip (fd, sock_ipaddr);
 
+        debugf("handle_connection: fd=%d peer=%s\n", fd, peer_ipaddr);
+
         log_message (LOG_CONN, config->bindsame ?
                      "Connect (file descriptor %d): %s at [%s]" :
                      "Connect (file descriptor %d): %s",
@@ -1659,10 +1768,13 @@ void handle_connection (struct conn_s *connptr, union sockaddr_union* addr)
                 HC_FAIL();
         }
 
+        debugf("Reading request line from fd=%d\n", fd);
         if (read_request_line (connptr) < 0) {
+                debugf("Failed to read request line from fd=%d\n", fd);
                 update_stats (STAT_BADCONN);
                 goto done;
         }
+        debugf("Request line: %s\n", connptr->request_line ? connptr->request_line : "(null)");
 
         /*
          * The "hashofheaders" store the client's headers.
@@ -1681,7 +1793,12 @@ void handle_connection (struct conn_s *connptr, union sockaddr_union* addr)
         /*
          * Get all the headers from the client in a big hash.
          */
-        if (get_all_headers (connptr->client_fd, hashofheaders) < 0) {
+        debugf("Reading client headers from fd=%d\n", fd);
+#ifdef SSL_ENABLE
+        if (get_all_headers (connptr, connptr->client_fd, connptr->client_ssl.is_ssl, hashofheaders) < 0) {
+#else
+        if (get_all_headers (connptr, connptr->client_fd, 0, hashofheaders) < 0) {
+#endif
                 log_message (LOG_WARNING,
                              "Could not retrieve all the headers from the client");
                 indicate_http_error (connptr, 400, "Bad Request",
@@ -1743,13 +1860,16 @@ void handle_connection (struct conn_s *connptr, union sockaddr_union* addr)
 
         connptr->upstream_proxy = UPSTREAM_HOST (request->host);
         if (connptr->upstream_proxy != NULL) {
+                debugf("Connecting to upstream proxy for %s:%d\n", request->host, request->port);
                 if (connect_to_upstream (connptr, request) < 0) {
                         HC_FAIL();
                 }
         } else {
+                debugf("Connecting directly to %s:%d\n", request->host, request->port);
                 connptr->server_fd = opensock (request->host, request->port,
                                                connptr->server_ip_addr);
                 if (connptr->server_fd < 0) {
+                        debugf("Failed to connect to %s:%d - %s\n", request->host, request->port, strerror(errno));
                         indicate_http_error (connptr, 500, "Unable to connect",
                                              "detail",
                                              PACKAGE_NAME " "
@@ -1757,6 +1877,9 @@ void handle_connection (struct conn_s *connptr, union sockaddr_union* addr)
                                              "error", strerror (errno), NULL);
                         HC_FAIL();
                 }
+
+                debugf("Successfully connected to %s:%d on server_fd=%d\n",
+                       request->host, request->port, connptr->server_fd);
 
                 log_message (LOG_CONN,
                              "Established connection to host \"%s\" using "
@@ -1767,6 +1890,7 @@ void handle_connection (struct conn_s *connptr, union sockaddr_union* addr)
                         establish_http_connection (connptr, request);
         }
 
+        debugf("Processing client headers for fd=%d\n", fd);
         if (process_client_headers (connptr, hashofheaders) < 0) {
                 update_stats (STAT_BADCONN);
                 log_message (LOG_INFO,
@@ -1779,6 +1903,7 @@ void handle_connection (struct conn_s *connptr, union sockaddr_union* addr)
         }
 
         if (!connptr->connect_method || UPSTREAM_IS_HTTP(connptr)) {
+                debugf("Processing server headers for fd=%d\n", fd);
                 if (process_server_headers (connptr) < 0) {
                         update_stats (STAT_BADCONN);
                         log_message (LOG_INFO,
@@ -1799,7 +1924,10 @@ void handle_connection (struct conn_s *connptr, union sockaddr_union* addr)
                 }
         }
 
+        debugf("Starting relay loop: client_fd=%d <-> server_fd=%d\n",
+               connptr->client_fd, connptr->server_fd);
         relay_connection (connptr);
+        debugf("Relay loop finished for client_fd=%d\n", connptr->client_fd);
 
         log_message (LOG_INFO,
                      "Closed connection between local client (fd:%d) "

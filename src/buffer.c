@@ -30,6 +30,7 @@
 #include "buffer.h"
 #include "heap.h"
 #include "log.h"
+#include "ssl.h"
 
 #define BUFFER_HEAD(x) (x)->head
 #define BUFFER_TAIL(x) (x)->tail
@@ -209,7 +210,7 @@ static struct bufline_s *remove_from_buffer (struct buffer_s *buffptr)
  * Takes a connection and returns the number of bytes read.
  */
 #define READ_BUFFER_SIZE (1024 * 2)
-ssize_t read_buffer (int fd, struct buffer_s * buffptr)
+ssize_t read_buffer (struct ssl_conn_s *ssl_conn, int fd, struct buffer_s * buffptr)
 {
         ssize_t bytesin;
         unsigned char *buffer;
@@ -228,7 +229,14 @@ ssize_t read_buffer (int fd, struct buffer_s * buffptr)
                 return -ENOMEM;
         }
 
-        bytesin = read (fd, buffer, READ_BUFFER_SIZE);
+#ifdef SSL_ENABLE
+        if (ssl_conn && ssl_conn->is_ssl) {
+                bytesin = ssl_safe_read (ssl_conn, fd, buffer, READ_BUFFER_SIZE);
+        } else
+#endif
+        {
+                bytesin = read (fd, buffer, READ_BUFFER_SIZE);
+        }
 
         if (bytesin > 0) {
                 if (add_to_buffer (buffptr, buffer, bytesin) < 0) {
@@ -268,7 +276,7 @@ ssize_t read_buffer (int fd, struct buffer_s * buffptr)
  * Write the bytes in the buffer to the socket.
  * Takes a connection and returns the number of bytes written.
  */
-ssize_t write_buffer (int fd, struct buffer_s * buffptr)
+ssize_t write_buffer (struct ssl_conn_s *ssl_conn, int fd, struct buffer_s * buffptr)
 {
         ssize_t bytessent;
         struct bufline_s *line;
@@ -283,9 +291,18 @@ ssize_t write_buffer (int fd, struct buffer_s * buffptr)
         assert (BUFFER_HEAD (buffptr) != NULL);
         line = BUFFER_HEAD (buffptr);
 
-        bytessent =
-            send (fd, line->string + line->pos, line->length - line->pos,
-                  MSG_NOSIGNAL);
+#ifdef SSL_ENABLE
+        if (ssl_conn && ssl_conn->is_ssl) {
+                bytessent = ssl_safe_write (ssl_conn, fd,
+                                           line->string + line->pos,
+                                           line->length - line->pos);
+        } else
+#endif
+        {
+                bytessent =
+                    send (fd, line->string + line->pos, line->length - line->pos,
+                          MSG_NOSIGNAL);
+        }
 
         if (bytessent >= 0) {
                 /* bytes sent, adjust buffer */

@@ -22,8 +22,18 @@ use warnings;
 use strict;
 
 use IO::Socket;
+use Socket qw(AF_INET);
 use Getopt::Long;
 use Pod::Usage;
+
+# Try to load SSL modules (may not be available)
+my $ssl_available = 0;
+eval {
+	require IO::Socket::SSL;
+	IO::Socket::SSL->import();
+	$ssl_available = 1;
+};
+# Don't die here - only fail if SSL actually needed
 
 my $EOL = "\015\012";
 
@@ -35,6 +45,7 @@ my $method = "GET";
 my $dry_run = 0;
 my $help = 0;
 my $entity = undef;
+my $force_ssl = 0;
 
 my $default_port = "80";
 my $port = $default_port;
@@ -44,7 +55,8 @@ sub process_options() {
 				"http-version=s" => \$http_version,
 				"method=s" => \$method,
 				"dry-run" => \$dry_run,
-				"entity=s" => \$entity);
+				"entity=s" => \$entity,
+				"ssl" => \$force_ssl);
 	die "Error reading cmdline options! $!" unless $result;
 
 	pod2usage(1) if $help;
@@ -95,11 +107,37 @@ unless (@ARGV > 1) {
 }
 
 my $hostarg = shift(@ARGV);
-my $host = $hostarg;
 
-if ($host =~ /^([^:]+):(.*)/) {
-	$port = $2;
-	$host = $1;
+# Detect SSL from URL scheme or explicit flag
+my $use_ssl = $force_ssl;
+my $host = $hostarg;
+$port = $default_port;
+
+# Check if URL has https:// scheme
+if ($hostarg =~ m{^https://}) {
+	$use_ssl = 1;
+	# Extract host and port from URL
+	if ($hostarg =~ m{^https://([^:/]+)(?::(\d+))?}) {
+		$host = $1;
+		$port = $2 || 443;
+	}
+} elsif ($hostarg =~ m{^http://}) {
+	# Explicit http:// scheme
+	if ($hostarg =~ m{^http://([^:/]+)(?::(\d+))?}) {
+		$host = $1;
+		$port = $2 || 80;
+	}
+} else {
+	# No scheme - parse host:port format
+	if ($host =~ /^([^:]+):(.*)$/) {
+		$port = $2;
+		$host = $1;
+	}
+}
+
+# Verify SSL available if needed
+if ($use_ssl && !$ssl_available) {
+	die "SSL/HTTPS requested but IO::Socket::SSL module not available";
 }
 
 foreach my $document (@ARGV) {
@@ -109,13 +147,38 @@ foreach my $document (@ARGV) {
 		exit(0);
 	}
 
-	my $remote = IO::Socket::INET->new(
+	my $remote;
+
+	if ($use_ssl) {
+		# SSL/HTTPS connection
+		# First create a plain socket
+		my $sock = IO::Socket::INET->new(
+			Proto => "tcp",
+			PeerAddr => $host,
+			PeerPort => $port,
+		) or die "cannot connect to daemon on $host (port $port): $!";
+
+		# Then upgrade to SSL
+		$remote = IO::Socket::SSL->start_SSL($sock,
+			SSL_hostname => $host,
+			SSL_verify_mode => 0x00,  # SSL_VERIFY_NONE (accept self-signed)
+		);
+
+		unless ($remote) {
+			die "SSL upgrade failed for $host (port $port): " .
+			    IO::Socket::SSL::errstr();
+		}
+	} else {
+		# Plain HTTP connection
+		$remote = IO::Socket::INET->new(
 						Proto     => "tcp",
 						PeerAddr  => $host,
 						PeerPort  => $port,
 					);
-	unless ($remote) {
-		die "cannot connect to http daemon on $host (port $port)";
+
+		unless ($remote) {
+			die "cannot connect to http daemon on $host (port $port)";
+		}
 	}
 
 	$remote->autoflush(1);

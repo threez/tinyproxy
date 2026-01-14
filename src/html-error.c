@@ -31,6 +31,7 @@
 #include "utils.h"
 #include "conf.h"
 #include "log.h"
+#include "ssl.h"
 
 #include <regex.h>
 
@@ -97,19 +98,48 @@ static void varsubst_sendline(struct conn_s *connptr, regex_t *re, char *p) {
 		size_t l;
 		int st = regexec(re, p, 1, &match, 0);
 		if(st == 0) {
+#ifdef SSL_ENABLE
+			if(match.rm_so > 0) ssl_safe_write(&connptr->client_ssl, fd, p, match.rm_so);
+#else
 			if(match.rm_so > 0) safe_write(fd, p, match.rm_so);
+#endif
 			l = match.rm_eo - match.rm_so;
 			assert(l>2 && l-2 < sizeof(varname));
 			p += match.rm_so;
 			memcpy(varname, p+1, l-2);
 			varname[l-2] = 0;
 			varval = lookup_variable(connptr->error_variables, varname);
-			if(varval) write_message(fd, "%s", varval);
-			else if(varval && !*varval) write_message(fd, "(unknown)");
-			else safe_write(fd, p, l);
+			if(varval) {
+				size_t varval_len = strlen(varval);
+#ifdef SSL_ENABLE
+				ssl_safe_write(&connptr->client_ssl, fd, varval, varval_len);
+#else
+				safe_write(fd, varval, varval_len);
+#endif
+			}
+			else if(varval && !*varval) {
+				const char *unknown = "(unknown)";
+#ifdef SSL_ENABLE
+				ssl_safe_write(&connptr->client_ssl, fd, unknown, strlen(unknown));
+#else
+				safe_write(fd, unknown, strlen(unknown));
+#endif
+			}
+			else {
+#ifdef SSL_ENABLE
+				ssl_safe_write(&connptr->client_ssl, fd, p, l);
+#else
+				safe_write(fd, p, l);
+#endif
+			}
 			p += l;
 		} else {
-			write_message(fd, "%s", p);
+			size_t p_len = strlen(p);
+#ifdef SSL_ENABLE
+			ssl_safe_write(&connptr->client_ssl, fd, p, p_len);
+#else
+			safe_write(fd, p, p_len);
+#endif
 			break;
 		}
 	}
@@ -145,10 +175,25 @@ int send_http_headers (
             "%s"
             "Connection: close\r\n" "\r\n";
 
-        return (write_message (connptr->client_fd, headers,
-                               connptr->protocol.major != 1 ? 0 : connptr->protocol.minor,
-                               code, message, PACKAGE,
-                               extra));
+        /* Format the header message */
+        char *buf = NULL;
+        int n = asprintf(&buf, headers,
+                        connptr->protocol.major != 1 ? 0 : connptr->protocol.minor,
+                        code, message, PACKAGE, extra);
+
+        if (n < 0 || !buf)
+                return -1;
+
+        /* Write using SSL-aware function */
+        ssize_t ret;
+#ifdef SSL_ENABLE
+        ret = ssl_safe_write(&connptr->client_ssl, connptr->client_fd, buf, n);
+#else
+        ret = safe_write(connptr->client_fd, buf, n);
+#endif
+        free(buf);
+
+        return (ret < 0) ? -1 : 0;
 }
 
 /*
@@ -201,15 +246,35 @@ int send_http_error_message (struct conn_s *connptr)
         error_file = get_html_file (connptr->error_number);
         if (!error_file || !(infile = fopen (error_file, "r"))) {
                 char *detail;
+                char *buf = NULL;
+                int n;
+                ssize_t ret;
+
                 if (error_file) log_message (LOG_ERR,
                                 "Error opening error file '%s' (%s)",
                                 error_file, strerror (errno));
                 detail = lookup_variable (connptr->error_variables, "detail");
-                return (write_message (connptr->client_fd, fallback_error,
-                                       connptr->error_number,
-                                       connptr->error_string,
-                                       connptr->error_string,
-                                       detail, PACKAGE));
+
+                /* Format the fallback error message */
+                n = asprintf(&buf, fallback_error,
+                            connptr->error_number,
+                            connptr->error_string,
+                            connptr->error_string,
+                            detail ? detail : "",
+                            PACKAGE);
+
+                if (n < 0 || !buf)
+                        return -1;
+
+                /* Write using SSL-aware function */
+#ifdef SSL_ENABLE
+                ret = ssl_safe_write(&connptr->client_ssl, connptr->client_fd, buf, n);
+#else
+                ret = safe_write(connptr->client_fd, buf, n);
+#endif
+                free(buf);
+
+                return (ret < 0) ? -1 : 0;
         }
 
         ret = send_html_file (infile, connptr);

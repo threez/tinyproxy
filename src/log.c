@@ -312,3 +312,28 @@ void shutdown_logging (void)
 
         logging_initialized = FALSE;
 }
+
+/**
+ * Debug output function - only outputs if debug_enabled is TRUE
+ * This is controlled by the -D command-line flag
+ */
+void debugf (const char *fmt, ...)
+{
+#ifndef NDEBUG
+        extern unsigned int debug_enabled;
+        va_list args;
+        char str[STRING_LENGTH];
+
+        if (!debug_enabled)
+                return;
+
+        va_start (args, fmt);
+        vsnprintf (str, STRING_LENGTH, fmt, args);
+        va_end (args);
+
+        fprintf (stderr, "DEBUG: %s", str);
+        fflush (stderr);
+#else
+        (void)fmt;  /* Suppress unused parameter warning */
+#endif
+}

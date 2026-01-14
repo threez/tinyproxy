@@ -165,6 +165,36 @@ Used when:
 - Connecting to destination servers
 - Looking up DNS for client requests
 
+#### DNS Resolution Implementation
+
+**Critical for Capsicum Mode:**
+All network connections must use the Casper `system.net` service for DNS resolution. Direct calls to `getaddrinfo()` will cause capability violations.
+
+**Implementation in `src/sock.c:166`:**
+```c
+#ifdef WITH_CASPER
+    /* Use Casper service if available, otherwise fall back to getaddrinfo */
+    if (cap_net != NULL) {
+        n = cap_getaddrinfo (cap_net, host, portstr, &hints, &res);
+    } else {
+        n = getaddrinfo (host, portstr, &hints, &res);
+    }
+#else
+    n = getaddrinfo (host, portstr, &hints, &res);
+#endif
+```
+
+**Why This is Required:**
+- `getaddrinfo()` attempts to access `/etc/resolv.conf` and other system files
+- In capability mode, file access by path is forbidden
+- Without Casper integration, tinyproxy will be killed by kernel (SIGKILL, exit code 137)
+- The NULL check provides graceful fallback during early initialization
+
+**Affected Operations:**
+- Connecting to upstream servers (HTTP and HTTPS backends)
+- Resolving upstream proxy hostnames
+- Any network connection requiring DNS lookup
+
 ### system.syslog Service
 
 Provides syslog logging functionality (if `Syslog` is enabled in config).
@@ -330,6 +360,42 @@ tinyproxy[PID]: entered capability mode
 
 ### Common Issues
 
+#### tinyproxy gets killed with SIGKILL (exit code 137)
+
+**Error:** Process terminated with exit code 137, tinyproxy dies when making upstream connections
+
+**Symptoms:**
+- Tinyproxy starts successfully
+- Process killed when first upstream connection attempted
+- In logs: Connection attempts followed by sudden termination
+- SSL tests fail with process death
+
+**Cause:** DNS resolution using `getaddrinfo()` directly instead of Casper service
+
+**Root Cause:**
+- `getaddrinfo()` tries to access `/etc/resolv.conf` for DNS resolution
+- In capability mode, file access by path is forbidden (ECAPMODE error)
+- Kernel kills the process for capability violation
+
+**Solution:**
+This was fixed in `src/sock.c:166` by using `cap_getaddrinfo()` from Casper service:
+```c
+#ifdef WITH_CASPER
+    if (cap_net != NULL) {
+        n = cap_getaddrinfo (cap_net, host, portstr, &hints, &res);
+    } else {
+        n = getaddrinfo (host, portstr, &hints, &res);
+    }
+#else
+    n = getaddrinfo (host, portstr, &hints, &res);
+#endif
+```
+
+If you encounter this issue:
+- Verify you're running a version with the Casper DNS fix
+- Check that `cap_net` service is initialized correctly
+- Ensure `--enable-capsicum` was used during build
+
 #### tinyproxy fails to start
 
 **Error:** `Failed to communicate with libcasper`
@@ -439,21 +505,103 @@ killall -HUP tinyproxy
 # Works! File content updated, FD remains valid
 ```
 
-## Integration with app-burg
+## SSL/TLS Integration with Capsicum
 
-When using tinyproxy with app-burg's certificate management:
+Tinyproxy's SSL/TLS support works seamlessly with Capsicum capability mode. This section documents the specific integration details.
 
-```conf
-# In tinyproxy.conf
-SSLCertificate "/var/db/appburg-certs/proxy.crt"
-SSLCertificateKey "/var/db/appburg-certs/proxy.key"
+### SSL in Capability Mode
+
+**Challenge:** SSL/TLS termination requires network connections to upstream servers, which involves DNS resolution. In capability mode, direct file access (like reading `/etc/resolv.conf`) is forbidden.
+
+**Solution:** The Casper `system.net` service provides DNS resolution without file access:
+
+```c
+// In src/sock.c:160-167
+#ifdef WITH_CASPER
+    if (cap_net != NULL) {
+        n = cap_getaddrinfo(cap_net, host, portstr, &hints, &res);
+    } else {
+        n = getaddrinfo(host, portstr, &hints, &res);
+    }
+#else
+    n = getaddrinfo(host, portstr, &hints, &res);
+#endif
 ```
 
-The app-burg cert service can:
-1. Update certificate files at fixed paths
-2. Send SIGHUP to tinyproxy
-3. Tinyproxy reloads from ssl_cert_fd/ssl_key_fd
-4. Zero downtime certificate rotation
+### Initialization Sequence for SSL + Capsicum
+
+**Phase 1 - Before Daemonization (in main.c):**
+1. Configuration loaded, SSL settings parsed
+2. SSL certificate file opened → `ssl_cert_fd` cached
+3. SSL private key file opened → `ssl_key_fd` cached
+4. SSL context created from file paths
+5. OpenSSL entropy pool pre-seeded
+6. `cap_begin()` called to initialize libcasper
+
+**Phase 2 - Before Main Loop (in child.c:129-138):**
+1. Listen socket capabilities restricted via `cap_server_socket()`
+   - Applies `CAP_ACCEPT`, `CAP_READ`, `CAP_WRITE`, `CAP_EVENT`
+2. `cap_start(config->syslog)` called:
+   - Enters capability mode via `caph_enter_casper()`
+   - Opens `system.net` Casper service for DNS
+   - Opens `system.syslog` Casper service (if configured)
+   - Logs: "entered capability mode"
+3. Process now in capability mode with full SSL support
+
+### Why Casper is Required for SSL
+
+**Without Casper `system.net` service:**
+- SSL client connects → proxy accepts connection
+- Proxy needs to connect to upstream server → calls `getaddrinfo()`
+- `getaddrinfo()` tries to read `/etc/resolv.conf`
+- Capability violation detected → kernel sends SIGKILL (exit code 137)
+- Proxy process dies immediately
+
+**With Casper `system.net` service:**
+- SSL client connects → proxy accepts connection
+- Proxy needs to connect to upstream server → calls `cap_getaddrinfo(cap_net, ...)`
+- Casper service performs DNS lookup via IPC (no file access needed)
+- Connection succeeds, proxy continues normally
+
+### SSL Certificate Reload in Capsicum
+
+**Before capability mode (file-based):**
+```c
+// main.c - Initial load
+ssl_cert_fd = open(config->ssl_cert_file, O_RDONLY);
+ssl_key_fd = open(config->ssl_key_file, O_RDONLY);
+```
+
+**After capability mode (FD-based):**
+```c
+// ssl.c - Reload from cached FD
+lseek(ssl_cert_fd, 0, SEEK_SET);  // Rewind to beginning
+FILE *fp = fdopen(dup(ssl_cert_fd), "r");  // Dup FD to preserve original
+// Parse certificate, create new SSL_CTX...
+fclose(fp);  // Closes dup'd FD, original ssl_cert_fd remains open
+```
+
+### Testing SSL with Capsicum
+
+The test suite (`tests/scripts/run_tests.sh`) validates SSL + Capsicum integration:
+
+```bash
+# Build with both features
+./configure --enable-ssl --enable-capsicum
+make
+
+# Run full test suite
+cd tests/scripts
+./run_tests.sh
+```
+
+**SSL Test Coverage:**
+- Direct HTTPS connections to test backend
+- HTTPS client → Proxy (SSL termination) → HTTP backend
+- Certificate reload via SIGHUP
+- Stats page access over SSL
+
+All tests verify the proxy doesn't get killed (exit code 137) when handling SSL connections.
 
 ## Technical Reference
 
@@ -492,10 +640,17 @@ cap_net_limit(limit);
 ### Source Code References
 
 **Capsicum initialization:**
-- `src/cap.h` - Capsicum wrapper declarations
-- `src/cap.c` - Capsicum implementation
-- `src/main.c:466-493` - File descriptor initialization
-- `src/child.c:96-102` - Capability mode entry
+- `src/cap.h` - Capsicum wrapper declarations and function prototypes
+- `src/cap.c` - Capsicum implementation (`cap_begin()`, `cap_start()`, `cap_server_socket()`)
+- `src/main.c:466-493` - File descriptor initialization (config, SSL certs, filter)
+- `src/child.c:129-138` - Capability mode entry in main loop setup
+  - Socket capability restriction via `cap_server_socket()`
+  - Casper service initialization via `cap_start()`
+
+**Casper DNS integration:**
+- `src/sock.c:160-167` - DNS resolution using `cap_getaddrinfo()`
+- Critical for preventing SIGKILL (exit code 137) in capability mode
+- Applies to all network connections (HTTP and HTTPS)
 
 **FD-based reload:**
 - `src/conf.c:534-608` - Config reload from FD

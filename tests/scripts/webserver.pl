@@ -32,6 +32,9 @@ use Getopt::Long;
 use Pod::Usage;
 use Fcntl ':flock'; # import LOCK_* constants
 
+# Load SSL modules if available (loaded on-demand based on --ssl-port)
+my $ssl_available = 0;
+
 my $NAME = "Tinyproxy-Test-Web-Server";
 my $server_header = "Server: $NAME";
 
@@ -45,6 +48,9 @@ my $access_log_file;
 my $error_log_file;
 my $document_root = "/tmp";
 my $help = 0;
+my $ssl_port = 0;  # 0 means SSL disabled
+my $ssl_cert_file = "";
+my $ssl_key_file = "";
 
 sub create_child($$$);
 
@@ -63,6 +69,34 @@ sub start_server($$) {
 					Reuse => 1);
 
 	logmsg "server started listening on port $port";
+
+	return $server;
+}
+
+sub start_ssl_server($$$$) {
+	my $proto = shift;
+	my $port = shift;
+	my $cert_file = shift;
+	my $key_file = shift;
+	my $server;
+
+	$server = IO::Socket::SSL->new(
+		Proto => $proto,
+		LocalAddr => '127.0.0.1',  # Force IPv4
+		LocalPort => $port,
+		Listen => SOMAXCONN,
+		Reuse => 1,
+		SSL_server => 1,
+		SSL_cert_file => $cert_file,
+		SSL_key_file => $key_file,
+		SSL_verify_mode => 0x00,  # SSL_VERIFY_NONE
+	);
+
+	if (!$server) {
+		die "Failed to create SSL server on port $port: " . IO::Socket::SSL::errstr();
+	}
+
+	logmsg "SSL server started listening on port $port";
 
 	return $server;
 }
@@ -260,7 +294,10 @@ sub process_options() {
 				"port=s" => \$port,
 				"pid-file=s" => \$pid_file,
 				"log-dir=s" => \$log_dir,
-				"root|document-root=s" => \$document_root);
+				"root|document-root=s" => \$document_root,
+				"ssl-port=s" => \$ssl_port,
+				"ssl-cert=s" => \$ssl_cert_file,
+				"ssl-key=s" => \$ssl_key_file);
 	die "Error reading cmdline options! $!" unless $result;
 
 	pod2usage(1) if $help;
@@ -270,6 +307,35 @@ sub process_options() {
 	($port) = $port =~ /^(\d+)$/ or die "invalid port";
 	$access_log_file = "$log_dir/webserver.access_log";
 	$error_log_file = "$log_dir/webserver.error_log";
+
+	# Validate SSL configuration
+	if ($ssl_port) {
+		($ssl_port) = $ssl_port =~ /^(\d+)$/ or die "invalid SSL port";
+
+		if (!$ssl_cert_file || !$ssl_key_file) {
+			die "SSL requires both --ssl-cert and --ssl-key";
+		}
+
+		if (! -f $ssl_cert_file) {
+			die "SSL certificate file not found: $ssl_cert_file";
+		}
+
+		if (! -f $ssl_key_file) {
+			die "SSL key file not found: $ssl_key_file";
+		}
+
+		# Try to load SSL modules
+		eval {
+			require IO::Socket::SSL;
+			IO::Socket::SSL->import();
+			$ssl_available = 1;
+		};
+		if ($@) {
+			die "SSL requested but IO::Socket::SSL not available: $@";
+		}
+
+		logmsg "SSL support enabled (IO::Socket::SSL loaded)";
+	}
 }
 
 sub daemonize() {
@@ -345,28 +411,51 @@ reopen_logs();
 $SIG{CHLD} = \&REAPER;
 
 my $server = start_server($proto, $port);
+my $ssl_server;
+
+# Start SSL server if configured
+if ($ssl_port && $ssl_available) {
+	$ssl_server = start_ssl_server($proto, $ssl_port, $ssl_cert_file, $ssl_key_file);
+}
+
+# Create select for multiplexing between HTTP and HTTPS
 my $slct = IO::Select->new($server);
+if ($ssl_server) {
+	$slct->add($ssl_server);
+}
 
 while (1) {
 	my @ready_for_reading = $slct->can_read();
 	foreach my $fh (@ready_for_reading) {
-		if ($fh != $server) {
-			logmsg "select: fh ready for reading but not server",
-				"don't know what to do...";
-		}
+		# Determine if this is SSL or plain socket
+		my $is_ssl = ($ssl_server && $fh == $ssl_server);
+		my $server_socket = $is_ssl ? $ssl_server : $server;
 
-		# new connection:
-		my $client = $server->accept() or do {
-			# try again if accept() returned because
-			# a signal was received
+		# Accept new connection
+		my $client = $server_socket->accept() or do {
+			# try again if accept() returned because a signal was received
 			if ($!{EINTR}) {
 				logmsg "accept: got signal EINTR ...";
 				next;
 			}
+			if ($is_ssl) {
+				logmsg "SSL accept failed: " . IO::Socket::SSL::errstr();
+				next;
+			}
 			die "accept: $!";
 		};
-		my $client_ip = inet_ntoa($client->peeraddr);
-		logmsg "connection from $client_ip at port " . $client->peerport;
+
+		my $client_ip;
+		if ($is_ssl) {
+			# SSL socket - use peerhost() method
+			$client_ip = $client->peerhost();
+			logmsg "SSL connection from $client_ip at port " . $client->peerport;
+		} else {
+			# Plain socket - use inet_ntoa()
+			$client_ip = inet_ntoa($client->peeraddr);
+			logmsg "connection from $client_ip at port " . $client->peerport;
+		}
+
 		create_child($client, \&child_action, $client_ip);
 		close $client;
 	}
